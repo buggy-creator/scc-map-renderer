@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>정복활동 지도 생성기</title>
+  <link href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", sans-serif;
+      background: #fafafa;
+      color: #222;
+    }
+    #toolbar {
+      padding: 12px 16px;
+      background: white;
+      border-bottom: 1px solid #e5e5e7;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    #drop-zone {
+      border: 2px dashed #c8c8d0;
+      padding: 8px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      color: #555;
+      transition: all 0.15s;
+      min-width: 220px;
+    }
+    #drop-zone:hover, #drop-zone.dragover {
+      border-color: #0E64D4;
+      background: #eff5ff;
+      color: #0E64D4;
+    }
+    button {
+      padding: 8px 16px;
+      border: 0;
+      border-radius: 6px;
+      background: #0E64D4;
+      color: white;
+      cursor: pointer;
+      font-weight: 500;
+      font-size: 13px;
+      transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    button:disabled { background: #c8c8d0; cursor: not-allowed; }
+    .stats { display: flex; gap: 6px; flex-wrap: wrap; }
+    .stat {
+      padding: 6px 10px;
+      background: #f1f1f4;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+    .stat-done { background: #dbeafe; color: #1e40af; }
+    .stat-pending { background: #f3f4f6; color: #555; }
+    #map { height: calc(100vh - 64px); width: 100%; }
+    .maplibregl-ctrl-attrib { font-size: 10px; }
+    .empty-hint {
+      position: absolute;
+      top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      color: #888;
+      font-size: 14px;
+      pointer-events: none;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <h1>🚩 정복활동 지도</h1>
+    <label id="drop-zone">
+      <input type="file" id="csv-input" accept=".csv,text/csv" style="display:none">
+      <span id="drop-text">CSV 파일을 드래그하거나 클릭해서 선택</span>
+    </label>
+    <button id="download-btn" disabled>PNG 다운로드</button>
+    <div class="stats" id="stats"></div>
+  </div>
+  <div id="map">
+    <div class="empty-hint" id="empty-hint">
+      CSV 업로드하면 지도가 표시됩니다<br>
+      <small style="color:#aaa">필수 컬럼: location_x (경도), location_y (위도), status</small>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/papaparse@5.4.1/papaparse.min.js"></script>
+  <script>
+    // ---------- map setup ----------
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: {
+        version: 8,
+        sources: {
+          'dark-tiles': {
+            type: 'raster',
+            tiles: [
+              'https://a.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}.png',
+              'https://b.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}.png',
+              'https://c.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}.png',
+            ],
+            tileSize: 256,
+            attribution: '&copy; <a href="https://carto.com/">CARTO</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+          },
+        },
+        layers: [{ id: 'basemap', type: 'raster', source: 'dark-tiles' }],
+      },
+      center: [126.978, 37.566],   // 서울 시청
+      zoom: 11,
+      preserveDrawingBuffer: true,  // canvas.toDataURL() 위해 필수
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
+
+    // ---------- state ----------
+    let places = [];
+
+    // ---------- handlers ----------
+    function statusBucket(s) {
+      return s === 'not_yet' ? 'not_yet' : 'done';
+    }
+
+    function loadCsv(text) {
+      const parsed = Papa.parse(text, { header: true, skipEmptyLines: true });
+      if (parsed.errors.length) {
+        console.warn('CSV parse errors:', parsed.errors);
+      }
+      places = parsed.data
+        .map(r => ({
+          lng: parseFloat(r.location_x),
+          lat: parseFloat(r.location_y),
+          status: (r.status || '').trim(),
+          name: r.name || '',
+        }))
+        .filter(p => isFinite(p.lng) && isFinite(p.lat));
+
+      if (!places.length) {
+        alert('유효한 좌표가 없습니다. CSV에 location_x, location_y 컬럼이 있는지 확인하세요.');
+        return;
+      }
+
+      renderPoints();
+      updateStats();
+      document.getElementById('download-btn').disabled = false;
+      document.getElementById('empty-hint').style.display = 'none';
+    }
+
+    function buildLayers() {
+      if (map.getLayer('done-pts')) map.removeLayer('done-pts');
+      if (map.getLayer('pending-pts')) map.removeLayer('pending-pts');
+      if (map.getSource('done-pts')) map.removeSource('done-pts');
+      if (map.getSource('pending-pts')) map.removeSource('pending-pts');
+
+      const features = (arr) => ({
+        type: 'FeatureCollection',
+        features: arr.map(p => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [p.lng, p.lat] },
+          properties: { name: p.name, status: p.status },
+        })),
+      });
+
+      const done = places.filter(p => statusBucket(p.status) === 'done');
+      const pending = places.filter(p => statusBucket(p.status) === 'not_yet');
+
+      map.addSource('done-pts', { type: 'geojson', data: features(done) });
+      map.addLayer({
+        id: 'done-pts', type: 'circle', source: 'done-pts',
+        paint: {
+          'circle-radius': 5,
+          'circle-color': '#2563EB',
+          'circle-stroke-color': '#1E40AF',
+          'circle-stroke-width': 0.6,
+          'circle-opacity': 0.95,
+        },
+      });
+      map.addSource('pending-pts', { type: 'geojson', data: features(pending) });
+      map.addLayer({
+        id: 'pending-pts', type: 'circle', source: 'pending-pts',
+        paint: {
+          'circle-radius': 4.5,
+          'circle-color': '#FFFFFF',
+          'circle-stroke-color': '#BBBBBB',
+          'circle-stroke-width': 0.6,
+          'circle-opacity': 0.95,
+        },
+      });
+
+      // tooltip
+      ['done-pts', 'pending-pts'].forEach(layer => {
+        map.on('click', layer, (e) => {
+          const p = e.features[0].properties;
+          new maplibregl.Popup()
+            .setLngLat(e.lngLat)
+            .setHTML(`<strong>${p.name || '(이름 없음)'}</strong><br>${p.status}`)
+            .addTo(map);
+        });
+        map.on('mouseenter', layer, () => map.getCanvas().style.cursor = 'pointer');
+        map.on('mouseleave', layer, () => map.getCanvas().style.cursor = '');
+      });
+    }
+
+    function fitToData() {
+      const bounds = new maplibregl.LngLatBounds();
+      places.forEach(p => bounds.extend([p.lng, p.lat]));
+      map.fitBounds(bounds, { padding: 80, animate: false, maxZoom: 17 });
+    }
+
+    function renderPoints() {
+      if (map.loaded()) {
+        buildLayers();
+        fitToData();
+      } else {
+        map.once('load', () => { buildLayers(); fitToData(); });
+      }
+    }
+
+    function updateStats() {
+      const c = places.reduce((a, p) => { a[p.status] = (a[p.status] || 0) + 1; return a; }, {});
+      const done = (c.conqured || 0) + (c.closed || 0) + (c.not_accessible || 0);
+      const stats = document.getElementById('stats');
+      stats.innerHTML = `
+        <span class="stat">전체 ${places.length}</span>
+        <span class="stat stat-done">정복+휴업+불가 ${done}</span>
+        <span class="stat stat-pending">미정복 ${c.not_yet || 0}</span>
+      `;
+    }
+
+    function download() {
+      const btn = document.getElementById('download-btn');
+      btn.disabled = true;
+      btn.textContent = '렌더링 중...';
+      // 타일이 다 그려진 후 캡쳐
+      const grab = () => {
+        const url = map.getCanvas().toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `정복활동_지도_${new Date().toISOString().replace(/[:.]/g,'-').slice(0,16)}.png`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        btn.disabled = false;
+        btn.textContent = 'PNG 다운로드';
+      };
+      if (map.areTilesLoaded() && map.isStyleLoaded()) {
+        map.once('idle', grab);
+        map.triggerRepaint();
+      } else {
+        map.once('idle', grab);
+      }
+    }
+
+    // ---------- input wiring ----------
+    const dropZone = document.getElementById('drop-zone');
+    const csvInput = document.getElementById('csv-input');
+    const dropText = document.getElementById('drop-text');
+
+    function handleFile(f) {
+      if (!f) return;
+      dropText.textContent = f.name;
+      f.text().then(loadCsv);
+    }
+
+    dropZone.addEventListener('click', () => csvInput.click());
+    csvInput.addEventListener('change', e => handleFile(e.target.files[0]));
+
+    ['dragenter', 'dragover'].forEach(evt =>
+      dropZone.addEventListener(evt, e => {
+        e.preventDefault();
+        dropZone.classList.add('dragover');
+      })
+    );
+    ['dragleave', 'drop'].forEach(evt =>
+      dropZone.addEventListener(evt, e => {
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+      })
+    );
+    dropZone.addEventListener('drop', e => handleFile(e.dataTransfer.files[0]));
+
+    document.getElementById('download-btn').addEventListener('click', download);
+  </script>
+</body>
+</html>
